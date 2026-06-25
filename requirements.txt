@@ -1,7 +1,10 @@
-﻿streamlit
+streamlit
 pandas
 numpy
 yfinance
 pyyaml
 requests
 plotly
+fastapi
+uvicorn[standard]
+pydantic

@@ -1,0 +1,249 @@
+// ══════════════════════════════════════════════════════════════════════════════
+// ICC Strategy — Indication · Correction · Continuation
+// Paper-Trading Bot  |  MCG · MNQ · SIL
+//
+// How the pattern works:
+//   1. INDICATION  — Full-body candle closes above a swing HIGH (bullish)
+//                    or below a swing LOW (bearish).  The broken swing
+//                    level becomes the KEY LEVEL.
+//   2. CORRECTION  — Price retraces back INTO the key level.
+//   3. CONTINUATION— Price rejects off the key level and resumes.
+//                    Entry = LIMIT at the key level when price returns to it.
+//                    (Automated: enters on the first candle close back above/
+//                     below the key level after the correction touches it.)
+//
+// Entry  : limit at key level (correction-phase touch)
+// SL     : below/above the correction swing extreme + 2 ticks
+// TP     : entry ± risk × R:R ratio  OR  manual close
+//
+// Alerts fire JSON payloads → your webhook_server.py → SQLite journal
+// ══════════════════════════════════════════════════════════════════════════════
+
+//@version=5
+strategy(
+    title            = "ICC Strategy — Paper Bot",
+    overlay          = true,
+    initial_capital  = 50000,
+    default_qty_type = strategy.fixed,
+    default_qty_value= 1,
+    commission_type  = strategy.commission.cash_per_order,
+    commission_value = 5,
+    calc_on_order_fills = true,
+    process_orders_on_close = false
+)
+
+// ─── INPUTS ────────────────────────────────────────────────────────────────────
+var string GRP_SETUP   = "Setup Detection"
+var string GRP_EXIT    = "Exit Rules"
+var string GRP_WEBHOOK = "Webhook"
+var string GRP_VIS     = "Visuals"
+
+i_swing_lb      = input.int  (20,    "Swing Lookback (bars)",         minval=5, maxval=200, group=GRP_SETUP)
+i_max_corr_bars = input.int  (20,    "Max bars: Correction phase",    minval=1, maxval=100, group=GRP_SETUP)
+i_corr_tolerance= input.float(0.10,  "Correction tolerance (% of level)", minval=0, step=0.05, group=GRP_SETUP,
+                               tooltip="How far BEYOND the key level price may wick before the setup is invalidated.")
+
+i_rr            = input.float(2.0,   "Risk : Reward",                 minval=0.5, step=0.5, group=GRP_EXIT)
+i_token         = input.string("ICC_BOT_SECRET", "Webhook token",     group=GRP_WEBHOOK,
+                                tooltip="Must match the webhook_token in your server settings.")
+
+i_show_zones    = input.bool (true,  "Show phase background",         group=GRP_VIS)
+i_show_pivots   = input.bool (true,  "Show swing high/low lines",     group=GRP_VIS)
+i_show_labels   = input.bool (true,  "Show phase labels",             group=GRP_VIS)
+
+// ─── SWING DETECTION ──────────────────────────────────────────────────────────
+// [1] shifts one bar back so we never look at the current bar's data.
+pivot_high = ta.highest(high, i_swing_lb)[1]
+pivot_low  = ta.lowest (low,  i_swing_lb)[1]
+
+// ─── HELPERS ──────────────────────────────────────────────────────────────────
+// Full-body closure: BOTH open and close are beyond the level.
+body_above(lvl) => math.min(open, close) > lvl
+body_below(lvl) => math.max(open, close) < lvl
+
+// Build the JSON alert string.
+make_entry_msg(sym, sd, ep, sl, tp, kl, setup) =>
+    '{"token":"' + i_token +
+    '","symbol":"' + sym +
+    '","side":"'   + sd  +
+    '","entry":'   + str.tostring(ep,  "#.####") +
+    ',"sl":'       + str.tostring(sl,  "#.####") +
+    ',"tp":'       + str.tostring(tp,  "#.####") +
+    ',"key_level":'+ str.tostring(kl,  "#.####") +
+    ',"signal":"entry","setup":"' + setup + '"}'
+
+make_exit_msg(sym, result, ep, xp, bars) =>
+    '{"token":"' + i_token +
+    '","symbol":"' + sym +
+    '","signal":"exit","result":"' + result +
+    '","entry_price":'  + str.tostring(ep,  "#.####") +
+    ',"exit_price":'    + str.tostring(xp,  "#.####") +
+    ',"bars_held":'     + str.tostring(bars) + '}'
+
+// ─── STATE MACHINE ────────────────────────────────────────────────────────────
+//  0 = idle
+//  1 = bullish correction watch  (waiting for price to touch key level from above)
+//  2 = bearish correction watch  (waiting for price to touch key level from below)
+var int   icc_state  = 0
+var float key_lvl    = na
+var float corr_ext   = na   // lowest low (bull) or highest high (bear) during correction
+var int   phase_bars = 0
+
+// Flags reset each bar
+var bool  just_long  = false
+var bool  just_short = false
+just_long  := false
+just_short := false
+
+// ── State 0 → Indication ──────────────────────────────────────────────────────
+if icc_state == 0
+    if body_above(pivot_high)
+        icc_state  := 1
+        key_lvl    := pivot_high
+        corr_ext   := low          // initialise to current bar's low
+        phase_bars := 0
+    else if body_below(pivot_low)
+        icc_state  := 2
+        key_lvl    := pivot_low
+        corr_ext   := high
+        phase_bars := 0
+
+// ── State 1 → Bullish correction watch ────────────────────────────────────────
+else if icc_state == 1
+    phase_bars += 1
+    corr_ext   := math.min(corr_ext, low)   // track deepest point of pullback
+
+    inval_level = key_lvl * (1.0 - i_corr_tolerance / 100.0)
+
+    if low <= key_lvl
+        // Price has returned to the key level — ENTER LONG (limit fill)
+        ep  = key_lvl
+        sl  = corr_ext - syminfo.mintick * 3
+        rsk = math.abs(ep - sl)
+        tp  = ep + rsk * i_rr
+
+        strategy.entry("ICC Long", strategy.long, limit=ep, comment="ICC▲")
+        strategy.exit ("ICC Long X", "ICC Long", stop=sl, limit=tp,
+                        comment_loss="SL ✗", comment_profit="TP ✓")
+
+        msg = make_entry_msg(syminfo.ticker, "long", ep, sl, tp, key_lvl, "bullish_icc")
+        alert(msg, alert.freq_once_per_bar_close)
+
+        just_long := true
+        icc_state := 0   // reset; exit manages the trade from here
+
+    else if close < inval_level or phase_bars > i_max_corr_bars
+        icc_state := 0   // setup invalidated — price blew through or timed out
+
+// ── State 2 → Bearish correction watch ────────────────────────────────────────
+else if icc_state == 2
+    phase_bars += 1
+    corr_ext   := math.max(corr_ext, high)
+
+    inval_level = key_lvl * (1.0 + i_corr_tolerance / 100.0)
+
+    if high >= key_lvl
+        // Price has returned to the key level — ENTER SHORT
+        ep  = key_lvl
+        sl  = corr_ext + syminfo.mintick * 3
+        rsk = math.abs(sl - ep)
+        tp  = ep - rsk * i_rr
+
+        strategy.entry("ICC Short", strategy.short, limit=ep, comment="ICC▼")
+        strategy.exit ("ICC Short X", "ICC Short", stop=sl, limit=tp,
+                        comment_loss="SL ✗", comment_profit="TP ✓")
+
+        msg = make_entry_msg(syminfo.ticker, "short", ep, sl, tp, key_lvl, "bearish_icc")
+        alert(msg, alert.freq_once_per_bar_close)
+
+        just_short := true
+        icc_state  := 0
+
+    else if close > inval_level or phase_bars > i_max_corr_bars
+        icc_state := 0
+
+// ─── EXIT ALERTS ──────────────────────────────────────────────────────────────
+// Fire when a trade closes so the webhook can log the result.
+var int prev_closed = 0
+if strategy.closedtrades > prev_closed
+    ct      = strategy.closedtrades - 1
+    ep_     = strategy.closedtrades.entry_price(ct)
+    xp_     = strategy.closedtrades.exit_price (ct)
+    pnl_    = strategy.closedtrades.profit     (ct)
+    bars_   = strategy.closedtrades.exit_bar_index(ct) - strategy.closedtrades.entry_bar_index(ct)
+    result_ = pnl_ > 0 ? "tp_hit" : "sl_hit"
+    alert(make_exit_msg(syminfo.ticker, result_, ep_, xp_, bars_),
+          alert.freq_once_per_bar_close)
+    prev_closed := strategy.closedtrades
+
+// ─── VISUALS ──────────────────────────────────────────────────────────────────
+// Phase background colour
+if i_show_zones
+    bg_col = icc_state == 1 ? color.new(color.green, 90) :
+             icc_state == 2 ? color.new(color.red,   90) : na
+    bgcolor(bg_col)
+
+// Key level line while setup is active
+plot(icc_state != 0 ? key_lvl : na, "Key Level",
+     color=color.new(color.orange, 0), linewidth=2, style=plot.style_line)
+
+// Swing reference lines (faint)
+plot(i_show_pivots ? pivot_high : na, "Swing High",
+     color=color.new(color.yellow, 65), linewidth=1, style=plot.style_stepline)
+plot(i_show_pivots ? pivot_low : na, "Swing Low",
+     color=color.new(color.aqua,   65), linewidth=1, style=plot.style_stepline)
+
+// Entry markers
+plotshape(just_long,  "Long Entry",  shape.triangleup,
+          location.belowbar, color=color.new(color.lime, 0), size=size.small)
+plotshape(just_short, "Short Entry", shape.triangledown,
+          location.abovebar, color=color.new(color.red,  0), size=size.small)
+
+// Phase label (top-right corner table)
+if i_show_labels and barstate.islast
+    phase_str = icc_state == 0 ? "IDLE" :
+                icc_state == 1 ? "CORRECTION (Bull)" :
+                icc_state == 2 ? "CORRECTION (Bear)" : "—"
+    var table info_tbl = table.new(position.top_right, 2, 3,
+                                   border_width=1,
+                                   border_color=color.gray,
+                                   bgcolor=color.new(color.black, 60))
+    table.cell(info_tbl, 0, 0, "ICC Phase",  text_color=color.silver, text_size=size.small)
+    table.cell(info_tbl, 1, 0, phase_str,
+               text_color=icc_state == 0 ? color.gray :
+                          icc_state == 1 ? color.lime  : color.red,
+               text_size=size.small)
+    table.cell(info_tbl, 0, 1, "Key Level",  text_color=color.silver, text_size=size.small)
+    table.cell(info_tbl, 1, 1, na(key_lvl) ? "—" : str.tostring(key_lvl, "#.####"),
+               text_color=color.orange, text_size=size.small)
+    table.cell(info_tbl, 0, 2, "Lookback",   text_color=color.silver, text_size=size.small)
+    table.cell(info_tbl, 1, 2, str.tostring(i_swing_lb) + " bars",
+               text_color=color.white, text_size=size.small)
+
+// ══════════════════════════════════════════════════════════════════════════════
+// TRADINGVIEW ALERT SETUP INSTRUCTIONS
+// ══════════════════════════════════════════════════════════════════════════════
+//
+//  1. Apply this script to MCG, MNQ, or SIL on the 1H or 15M chart.
+//
+//  2. Click the "Alerts" bell → Create Alert:
+//       Condition : ICC Strategy — Paper Bot  →  "alert() function calls"
+//       Frequency : "Once Per Bar Close"
+//       Webhook URL: https://<your-server>:8080/webhook
+//       Message   : {{strategy.order.alert_message}}
+//
+//     NOTE: Webhook alerts require TradingView Pro / Premium / Ultimate.
+//
+//  3. The JSON payload is built inside the script — the {{strategy.order.alert_message}}
+//     placeholder passes it through as-is to your server.
+//
+//  4. Repeat step 2 for each symbol (MCG, MNQ, SIL) with the same webhook URL.
+//
+//  5. Make sure your webhook_token here matches the one in the server settings.
+//
+//  LOCAL DEVELOPMENT (ngrok):
+//    Terminal 1:  ngrok http 8080
+//    Terminal 2:  uvicorn webhook_server:app --host 0.0.0.0 --port 8080
+//    Terminal 3:  streamlit run app.py
+//    Use the ngrok https URL as your TradingView webhook.
+// ══════════════════════════════════════════════════════════════════════════════
