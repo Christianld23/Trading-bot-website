@@ -165,7 +165,7 @@ def render_automation_tab():
     portfolio_value = float(st.session_state.get("total_portfolio_value", 0) or 0)
 
     st.write("**Universe**:", ", ".join(universe) if universe else "—")
-    st.write("**Cash on hand**: $", f"{cash_on_hand:,.2f}", " | **Portfolio**: $", f"{portfolio_value:,.2f}")
+    st.markdown(f"**Cash on hand**: ${cash_on_hand:,.2f} | **Portfolio**: ${portfolio_value:,.2f}")
 
     # Prices
     prices = {t: _get_stock_price(t) for t in universe}
